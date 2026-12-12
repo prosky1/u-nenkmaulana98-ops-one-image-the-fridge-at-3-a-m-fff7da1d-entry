@@ -1,332 +1,388 @@
 #!/usr/bin/env python3
-"""One Image: The Fridge at 3 A.M.
+"""One Image: The Fridge at 3 A.M. -- v2.
 
-Draws a single 1024x1024 PNG of the inside of a fridge at 3 a.m., where the
-food is living its secret night life:
-  - top shelf: the milk carton standing guard, eggs asleep beside it
-  - middle shelf (the focal joke): the leftovers holding an emergency meeting
-    around a tiny plate, one container mid-speech with its lid raised
-  - bottom shelf: the cake, pretending it was never touched, with a big bite
-    already taken out of it
-No words carry the joke. A small analog clock on the back wall reads 3:00.
+HOW LOW CAN THE KETCHUP GO?
+
+One frame, one joke, no words: at 3 a.m. the food is playing limbo. A giant
+red ketchup bottle arches backward under a celery-stick limbo bar (held up by
+a pickle jar on the left and a jam jar on the right) while an egg, a yogurt
+tub and a little pickle watch, all eyes on the bottle. The milk carton sleeps
+in the dark background. A small clock on the back wall reads 3:00.
+
+Why this instead of the v1 leftovers meeting: the field is saturated with
+poker nights, cake alibis and meetings, while limbo is a single unmistakable
+silhouette at thumbnail size -- one big red arch under a bar -- told by the
+food itself, with zero text.
+
+Technical note (this is what v1 got wrong): v1 imported numpy and Pillow and
+its server grade run died with exit 1. The grader runs
+`python3 -P -s /bot/main.py` in a pinned image, so v2 uses the STANDARD
+LIBRARY ONLY -- no third-party imports at all -- and ships its own tiny PNG
+encoder (zlib + struct). One file, deterministic, exit 0.
 """
+import binascii
 import math
 import os
-
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+import struct
+import zlib
 
 W = H = 1024
 OUT = "/output/entry.png"
 
 
-# ---------------------------------------------------------------- helpers
-def vgrad(w, h, top, bottom):
-    """Vertical RGB gradient as an RGB image."""
-    t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
-    top = np.array(top, dtype=np.float32)[None, None, :]
-    bottom = np.array(bottom, dtype=np.float32)[None, None, :]
-    arr = (top * (1.0 - t) + bottom * t).astype(np.uint8)
-    return Image.fromarray(np.repeat(arr, w, axis=1), "RGB")
+# ------------------------------------------------------------------ canvas
+class Canvas:
+    """An RGB canvas backed by one bytearray; shapes are scanline spans."""
+
+    def __init__(self, w, h):
+        self.w = w
+        self.h = h
+        self.px = bytearray(w * h * 3)
+
+    def hspan(self, y, x0, x1, rgb):
+        """Fill one horizontal span [x0, x1) on row y (clipped, C speed)."""
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, x0)
+        x1 = min(self.w, x1)
+        if x1 <= x0:
+            return
+        n = x1 - x0
+        self.px[(y * self.w + x0) * 3:(y * self.w + x1) * 3] = bytes(rgb) * n
+
+    def vgrad(self, top, bottom):
+        """Vertical gradient, top colour to bottom colour."""
+        for y in range(self.h):
+            t = y / max(1, self.h - 1)
+            rgb = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+            self.hspan(y, 0, self.w, rgb)
+
+    def rect(self, x0, y0, x1, y1, rgb):
+        for y in range(max(0, y0), min(self.h, y1)):
+            self.hspan(y, x0, x1, rgb)
+
+    def ellipse(self, cx, cy, rx, ry, rgb):
+        """Filled ellipse, centre (cx, cy), radii (rx, ry)."""
+        if rx <= 0 or ry <= 0:
+            return
+        for y in range(max(0, cy - ry), min(self.h, cy + ry + 1)):
+            dy = (y - cy) / ry
+            if abs(dy) >= 1.0:
+                continue
+            dx = rx * math.sqrt(1.0 - dy * dy)
+            self.hspan(y, int(cx - dx), int(cx + dx) + 1, rgb)
+
+    def circle(self, cx, cy, r, rgb):
+        self.ellipse(cx, cy, r, r, rgb)
+
+    def poly(self, pts, rgb):
+        """Filled polygon (scanline edge intersections)."""
+        if len(pts) < 3:
+            return
+        ymin = max(0, min(p[1] for p in pts))
+        ymax = min(self.h - 1, max(p[1] for p in pts))
+        n = len(pts)
+        for y in range(ymin, ymax + 1):
+            xs = []
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                if (y0 <= y < y1) or (y1 <= y < y0):
+                    t = (y - y0) / (y1 - y0)
+                    xs.append(x0 + t * (x1 - x0))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.hspan(y, int(xs[i]), int(xs[i + 1]) + 1, rgb)
+
+    def rrect(self, x0, y0, x1, y1, rad, rgb):
+        """Filled rounded rectangle."""
+        rad = max(0, min(rad, (x1 - x0) // 2, (y1 - y0) // 2))
+        self.rect(x0 + rad, y0, x1 - rad, y1, rgb)
+        self.rect(x0, y0 + rad, x1, y1 - rad, rgb)
+        for cx, cy in ((x0 + rad, y0 + rad), (x1 - rad, y0 + rad),
+                       (x0 + rad, y1 - rad), (x1 - rad, y1 - rad)):
+            self.ellipse(cx, cy, rad, rad, rgb)
+
+    def thick_line(self, x0, y0, x1, y1, w, rgb):
+        """A thick line drawn as overlapping circles along the segment."""
+        length = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(length / max(2, w // 3)))
+        for i in range(steps + 1):
+            t = i / steps
+            self.circle(int(x0 + (x1 - x0) * t), int(y0 + (y1 - y0) * t),
+                        max(1, w // 2), rgb)
+
+    def arc(self, cx, cy, r, a0, a1, rgb, w=4):
+        """An arc (angles in degrees, 0 = east, going clockwise on screen)."""
+        steps = max(4, int(abs(a1 - a0) * r / 90))
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            self.circle(int(cx + r * math.cos(a)), int(cy + r * math.sin(a)),
+                        max(1, w // 2), rgb)
+
+    def glow(self, cx, cy, radius, rgb, peak):
+        """Soft radial glow, alpha-blended onto the canvas."""
+        x0 = max(0, cx - radius)
+        x1 = min(self.w, cx + radius)
+        y0 = max(0, cy - radius)
+        y1 = min(self.h, cy + radius)
+        px = self.px
+        w = self.w
+        for y in range(y0, y1):
+            dy = y - cy
+            dxmax = math.sqrt(max(0, radius * radius - dy * dy))
+            xa = max(x0, int(cx - dxmax))
+            xb = min(x1, int(cx + dxmax))
+            base = y * w * 3
+            for x in range(xa, xb):
+                dx = x - cx
+                r = math.sqrt(dx * dx + dy * dy) / radius
+                if r >= 1.0:
+                    continue
+                a = peak * (1.0 - r) * (1.0 - r)
+                if a < 1:
+                    continue
+                a /= 255.0
+                i = base + x * 3
+                px[i] = int(px[i] + (rgb[0] - px[i]) * a)
+                px[i + 1] = int(px[i + 1] + (rgb[1] - px[i + 1]) * a)
+                px[i + 2] = int(px[i + 2] + (rgb[2] - px[i + 2]) * a)
+
+    def vignette(self, strength=0.45, start=0.42):
+        """Darken the corners: factor 1 inside, down to 1-strength outside."""
+        px = self.px
+        w, h = self.w, self.h
+        cx, cy = w / 2.0, h / 2.0
+        maxr = math.hypot(cx, cy)
+        for y in range(h):
+            dy = (y - cy) / maxr
+            base = y * w * 3
+            for x in range(w):
+                dx = (x - cx) / maxr
+                r = math.sqrt(dx * dx + dy * dy)
+                if r <= start:
+                    continue
+                f = 1.0 - strength * (r - start) / (1.0 - start)
+                i = base + x * 3
+                px[i] = int(px[i] * f)
+                px[i + 1] = int(px[i + 1] * f)
+                px[i + 2] = int(px[i + 2] * f)
+
+    def png_bytes(self):
+        """Encode the canvas as a PNG (colour type 2, filter 0 per row)."""
+        raw = bytearray()
+        stride = self.w * 3
+        for y in range(self.h):
+            raw.append(0)
+            raw += self.px[y * stride:(y + 1) * stride]
+        comp = zlib.compress(bytes(raw), 9)
+
+        def chunk(tag, data):
+            out = struct.pack(">I", len(data)) + tag + data
+            out += struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF)
+            return out
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", comp) + chunk(b"IEND", b""))
 
 
-def radial_glow(size, center, radius, color, peak=200):
-    """Soft radial glow on a transparent layer."""
-    layer = Image.new("L", (size, size), 0)
-    d = ImageDraw.Draw(layer)
-    steps = 48
-    for i in range(steps, 0, -1):
-        r = radius * i / steps
-        a = int(peak * (1.0 - i / steps) ** 2)
-        d.ellipse([center[0] - r, center[1] - r, center[0] + r, center[1] + r],
-                  fill=a)
-    layer = layer.filter(ImageFilter.GaussianBlur(18))
-    glow = Image.new("RGB", (size, size), color)
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(glow, (0, 0), layer)
-    return out
+# ------------------------------------------------------------------ helpers
+DARK = (24, 20, 18)
+WHITE = (255, 255, 255)
 
 
-def rrect(d, box, rad, **kw):
-    d.rounded_rectangle(box, radius=rad, **kw)
-
-
-def eyes(d, cx, cy, r, dx=0, dy=0, closed=False, color=(30, 24, 18)):
-    """Two simple eyes. dx/dy shift the pupils (look direction)."""
-    gap = r * 1.15
+def eyes(c, cx, cy, r, dx=0, dy=0, closed=False):
+    """Two eyes; dx/dy shift the pupils (look direction)."""
+    gap = int(r * 1.25)
     if closed:  # asleep: two downward curves
         for sx in (-gap, gap):
-            d.arc([cx + sx - r * 0.8, cy - r * 0.4, cx + sx + r * 0.8,
-                   cy + r * 0.9], 20, 160, fill=color, width=max(2, r // 3))
+            c.arc(cx + sx, cy, r, 20, 160, DARK, max(2, r // 3))
         return
     for sx in (-gap, gap):
-        d.ellipse([cx + sx - r, cy - r, cx + sx + r, cy + r], fill=(255, 255, 255))
-        d.ellipse([cx + sx - r * 0.55 + dx, cy - r * 0.55 + dy,
-                   cx + sx + r * 0.55 + dx, cy + r * 0.55 + dy], fill=color)
+        c.ellipse(cx + sx, cy, r, r, WHITE)
+        c.circle(cx + sx + dx, cy + dy, max(2, r * 3 // 5), DARK)
 
 
-def mouth(d, cx, cy, w, kind="smile"):
+def mouth(c, cx, cy, w, kind="smile"):
     if kind == "smile":
-        d.arc([cx - w, cy - w * 0.4, cx + w, cy + w * 0.9], 15, 165,
-              fill=(30, 24, 18), width=3)
-    elif kind == "o":  # speaking / surprised
-        d.ellipse([cx - w * 0.55, cy - w * 0.35, cx + w * 0.55, cy + w * 0.55],
-                  fill=(40, 16, 16))
+        c.arc(cx, cy - w // 3, w, 15, 165, DARK, 3)
+    elif kind == "o":  # effort / surprise
+        c.ellipse(cx, cy, int(w * 0.62), int(w * 0.75), (52, 18, 18))
     elif kind == "flat":
-        d.line([cx - w, cy, cx + w, cy], fill=(30, 24, 18), width=3)
+        c.thick_line(cx - w, cy, cx + w, cy, 3, DARK)
 
 
-def shadow(img, box, blur=10, alpha=90):
-    layer = Image.new("L", img.size, 0)
-    d = ImageDraw.Draw(layer)
-    d.ellipse(box, fill=alpha)
-    layer = layer.filter(ImageFilter.GaussianBlur(blur))
-    black = Image.new("RGB", img.size, (0, 0, 0))
-    img.paste(black, (0, 0), layer)
-    return img
+def outline_ellipse(c, cx, cy, rx, ry, rgb, ow=5, outline=(18, 22, 34)):
+    """Ellipse with a dark outline: bigger dark ellipse underneath."""
+    c.ellipse(cx, cy, rx + ow, ry + ow, outline)
+    c.ellipse(cx, cy, rx, ry, rgb)
 
 
-def shelf(img, y, x0=70, x1=954):
-    """A glass shelf: bright front edge + faint body."""
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([x0, y, x1, y + 10], fill=(200, 220, 235, 60))
-    d.rectangle([x0, y, x1, y + 3], fill=(235, 245, 255, 170))
-    d.rectangle([x0, y + 10, x1, y + 13], fill=(10, 16, 28, 160))
-    return img
+def outline_rrect(c, x0, y0, x1, y1, rad, rgb, ow=4,
+                  outline=(18, 22, 34)):
+    c.rrect(x0 - ow, y0 - ow, x1 + ow, y1 + ow, rad + ow, outline)
+    c.rrect(x0, y0, x1, y1, rad, rgb)
 
 
-# ---------------------------------------------------------------- scene
+def bezier(p0, p1, p2, t):
+    """Point on a quadratic Bezier curve."""
+    u = 1.0 - t
+    return (u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+            u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1])
+
+
+# -------------------------------------------------------------------- scene
 def build():
-    img = vgrad(W, H, (26, 42, 66), (10, 17, 32)).convert("RGBA")
+    c = Canvas(W, H)
+    # night inside the fridge: deep navy, a little lighter toward the shelf
+    c.vgrad((20, 32, 60), (10, 17, 34))
 
-    # side walls: darker door-frame strips with a cold inner highlight
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([0, 0, 58, H], fill=(6, 10, 20, 255))
-    d.rectangle([966, 0, W, H], fill=(6, 10, 20, 255))
-    d.rectangle([58, 0, 66, H], fill=(90, 120, 160, 90))
-    d.rectangle([958, 0, 966, H], fill=(90, 120, 160, 90))
-    # (no vertical streaks: they read as pillars, not fridge walls)
+    # side walls: dark door-frame strips with a cold inner highlight
+    c.rect(0, 0, 54, H, (6, 10, 20))
+    c.rect(970, 0, W, H, (6, 10, 20))
+    c.rect(54, 0, 62, H, (96, 126, 168))
+    c.rect(962, 0, 970, H, (96, 126, 168))
 
-    # warm bulb glow, top centre
-    glow = radial_glow(W, (512, 46), 430, (255, 214, 130), peak=150)
-    img.alpha_composite(glow)
-    # bulb + short cord
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([506, 0, 518, 34], fill=(40, 36, 30, 255))
-    d.ellipse([486, 26, 538, 82], fill=(255, 240, 190, 255))
-    d.ellipse([494, 34, 530, 74], fill=(255, 252, 225, 255))
+    # warm bulb glow, top centre + the bulb itself
+    c.glow(512, 60, 430, (255, 208, 128), 95)
+    c.rect(505, 0, 519, 36, (44, 40, 34))
+    outline_ellipse(c, 512, 58, 26, 30, (255, 240, 188), 3)
+    c.ellipse(512, 58, 17, 20, (255, 252, 224))
 
-    # small analog clock on the back wall, hands at 3:00
-    cx, cy, cr = 884, 168, 46
-    d.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=(232, 236, 240, 255),
-              outline=(20, 26, 38, 255), width=5)
+    # small analog clock on the back wall, hands at 3:00 (no text at all)
+    cx, cy, cr = 884, 152, 46
+    outline_ellipse(c, cx, cy, cr, cr, (232, 236, 240), 4)
     for ang in range(0, 360, 30):
         a = math.radians(ang)
-        x0 = cx + (cr - 8) * math.sin(a)
-        y0 = cy - (cr - 8) * math.cos(a)
-        x1 = cx + (cr - 2) * math.sin(a)
-        y1 = cy - (cr - 2) * math.cos(a)
-        d.line([x0, y0, x1, y1], fill=(20, 26, 38, 255), width=3)
-    d.line([cx, cy, cx + cr - 16, cy], fill=(20, 26, 38, 255), width=5)  # hour -> 3
-    d.line([cx, cy, cx, cy - (cr - 12)], fill=(20, 26, 38, 255), width=4)  # min -> 12
-    d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(180, 40, 40, 255))
+        c.thick_line(int(cx + (cr - 9) * math.sin(a)),
+                     int(cy - (cr - 9) * math.cos(a)),
+                     int(cx + (cr - 2) * math.sin(a)),
+                     int(cy - (cr - 2) * math.cos(a)), 3, (20, 26, 38))
+    c.thick_line(cx, cy, cx + cr - 16, cy, 5, (20, 26, 38))       # hour -> 3
+    c.thick_line(cx, cy, cx, cy - (cr - 12), 4, (20, 26, 38))     # minute -> 12
+    c.circle(cx, cy, 5, (180, 40, 40))
 
-    # ---------------- top shelf: milk on guard + sleeping eggs ----------
-    shelf(img, 292)
-    d = ImageDraw.Draw(img, "RGBA")
+    # ---- background: the milk carton, asleep in the dark, top-left -------
+    # deliberately dim and faceless-ish (closed eyes only): it must not
+    # compete with the limbo game in the foreground.
+    mx0, my0, mx1, my1 = 118, 300, 228, 512
+    c.rrect(mx0, my0, mx1, my1, 8, (74, 84, 102))
+    c.poly([(mx0, my0), (mx1, my0), (mx1 - 14, my0 - 42),
+            (mx0 + 14, my0 - 42)], (62, 70, 88))
+    c.rect(mx0, my0 + 96, mx1, my0 + 132, (52, 66, 96))  # blue band, dimmed
+    eyes(c, 173, my0 + 56, 8, closed=True)
+    mouth(c, 173, my0 + 82, 9, kind="flat")
 
-    # milk carton, standing tall and upright like a guard
-    shadow(img, [238, 268, 352, 296], blur=8, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [252, 108, 338, 292], 8, fill=(245, 247, 250, 255),
-          outline=(180, 190, 205, 255), width=2)
-    d.polygon([(252, 108), (338, 108), (322, 66), (268, 66)],
-              fill=(228, 234, 242, 255), outline=(180, 190, 205, 255))
-    d.rectangle([268, 66, 322, 80], fill=(196, 206, 220, 255))
-    d.rectangle([252, 196, 338, 236], fill=(66, 120, 200, 255))  # blue band
-    d.ellipse([283, 202, 307, 230], fill=(255, 255, 255, 255))  # droplet
-    d.polygon([(295, 202), (303, 214), (295, 222), (287, 214)],
-              fill=(255, 255, 255, 255))
-    # stern guard eyes on the carton, looking right toward the meeting below
-    eyes(d, 295, 158, 9, dx=3, dy=1)
-    d.line([282, 182, 308, 182], fill=(30, 24, 18, 255), width=3)
-    # tiny guard cap
-    d.polygon([(268, 66), (322, 66), (312, 44), (278, 44)],
-              fill=(40, 60, 110, 255))
+    # ---- the shelf the game happens on ----------------------------------
+    c.rect(62, 848, 962, 858, (210, 226, 240))
+    c.rect(62, 858, 962, 872, (12, 18, 32))
+    # drawer band below the shelf, kept very dark and quiet
+    c.rect(54, 872, 970, H, (13, 20, 38))
+    c.rect(54, 872, 970, 882, (110, 140, 182))
+    c.rrect(432, 962, 592, 986, 11, (28, 40, 62))
 
-    # egg carton, asleep, tilted slightly
-    shadow(img, [640, 272, 830, 296], blur=8, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [652, 216, 824, 292], 14, fill=(214, 190, 140, 255),
-          outline=(150, 124, 78, 255), width=2)
-    for i, ex in enumerate((692, 738, 784)):
-        d.ellipse([ex - 20, 224, ex + 20, 258], fill=(250, 244, 228, 255),
-                  outline=(200, 186, 150, 255), width=2)
-    eyes(d, 738, 276, 7, closed=True)
-    mouth(d, 738, 282, 8, kind="flat")
+    # ---- the two bar-holders: pickle jar (left) and jam jar (right) -----
+    # left: tall pickle jar, leaning slightly inward, lid holding the bar
+    outline_rrect(c, 108, 486, 246, 848, 14, (176, 200, 152), 4)
+    c.rrect(102, 464, 252, 490, 8, (122, 62, 42))  # wooden lid
+    for py in (530, 576, 622):
+        outline_ellipse(c, 177, py, 52, 22, (104, 152, 66), 2)
+    eyes(c, 177, 540, 10, dx=6, dy=1)
+    mouth(c, 177, 668, 10, kind="smile")
+    # right: tall jam jar, leaning slightly inward
+    outline_rrect(c, 778, 486, 916, 848, 14, (176, 58, 68), 4)
+    c.rrect(772, 464, 922, 490, 8, (238, 218, 128))  # pale lid
+    c.rect(778, 586, 916, 636, (246, 240, 226))  # paper label band
+    eyes(c, 847, 540, 10, dx=-6, dy=1)
+    mouth(c, 847, 668, 10, kind="smile")
 
-    # ---------------- middle shelf: THE MEETING ------------------------
-    shelf(img, 590)
-    d = ImageDraw.Draw(img, "RGBA")
+    # ---- the limbo bar: one celery stalk across both lids ---------------
+    outline_rrect(c, 168, 440, 856, 470, 13, (128, 186, 96), 3)
+    c.rect(168, 448, 856, 458, (168, 214, 130))  # pale top ridge
 
-    # the five leftovers sit in a tight arc around one small round table.
-    # the speaker stands centre, behind the table, lid flipped open.
-    def container(x, y, w, h, body, lid, lid_h=16):
-        """A leftover tub with a lid."""
-        shadow(img, [x - 8, y + h - 12, x + w + 8, y + h + 6], blur=7, alpha=80)
-        dd = ImageDraw.Draw(img, "RGBA")
-        rrect(dd, [x, y, x + w, y + h], 10, fill=body,
-              outline=(30, 34, 44, 255), width=2)
-        rrect(dd, [x - 4, y - lid_h, x + w + 4, y + 4], 8, fill=lid,
-              outline=(30, 34, 44, 255), width=2)
-        return x + w // 2, y + h // 2 + 8
+    # ---- THE KETCHUP BOTTLE: one big red arch under the bar --------------
+    # Spine: base standing on the shelf, body curving up and HARD back to
+    # the left, cap passing just under the celery bar. Overlapping circles
+    # along a quadratic Bezier make the bend; radius tapers toward the neck
+    # like a real ketchup bottle (fat base, shoulders, narrow neck).
+    p0, p1, p2 = (512, 852), (392, 592), (310, 492)
+    spine = [bezier(p0, p1, p2, t / 40.0) for t in range(41)]
 
-    # left: spaghetti tub, leaning in toward the speaker
-    cx, cy = container(148, 462, 118, 100, (232, 120, 80), (200, 90, 60))
-    eyes(d, cx, cy - 8, 8, dx=6, dy=0)
-    mouth(d, cx, cy + 24, 9)
-    # left-back: pickle jar (green pickles visible through glass)
-    shadow(img, [292, 536, 392, 580], blur=7, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [298, 424, 386, 574], 12, fill=(190, 215, 170, 190),
-          outline=(60, 90, 60, 255), width=2)
-    rrect(d, [294, 408, 390, 432], 8, fill=(120, 60, 40, 255))
-    for py in (452, 492, 532):
-        d.ellipse([310, py, 374, py + 34], fill=(110, 160, 70, 255),
-                  outline=(70, 110, 45, 255), width=2)
-    eyes(d, 342, 462, 7, dx=5, dy=2)
+    def radius_at(t):
+        if t < 0.55:  # fat body
+            return 84 - 10 * t
+        if t < 0.80:  # shoulders
+            return 84 - 10 * 0.55 - 26 * (t - 0.55) / 0.25
+        return 52 - 20 * (t - 0.80) / 0.20  # neck
 
-    # centre: THE SPEAKER — small tub, lid flipped open high, mouth open,
-    # one fork raised like a hand asking for the floor
-    shadow(img, [448, 556, 580, 586], blur=7, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [456, 478, 568, 572], 10, fill=(250, 238, 210, 255),
-          outline=(30, 34, 44, 255), width=2)
-    # lid flipped open: a real lid (110x20 rounded bar) rotated -48 deg,
-    # hinged at the tub's top-left corner so it reads as an open lid
-    lid = Image.new("RGBA", (120, 28), (0, 0, 0, 0))
-    dl = ImageDraw.Draw(lid)
-    dl.rounded_rectangle([0, 0, 120, 28], radius=10,
-                         fill=(220, 120, 90, 255), outline=(30, 34, 44, 255),
-                         width=2)
-    lid = lid.rotate(-48, expand=True, resample=Image.BICUBIC)
-    img.alpha_composite(lid, (372, 379))
-    eyes(d, 512, 516, 10, dx=0, dy=-2)
-    mouth(d, 512, 544, 11, kind="o")
-    d.line([556, 492, 592, 454], fill=(210, 210, 210, 255), width=6)
-    d.line([592, 454, 604, 440], fill=(210, 210, 210, 255), width=5)
-    d.line([586, 460, 600, 446], fill=(210, 210, 210, 255), width=5)
+    # dark outline pass, then red body, then a pale highlight on the outer
+    # (right-hand) curve so the arch reads in the dark
+    for t, (sx, sy) in zip([i / 40.0 for i in range(41)], spine):
+        c.circle(int(sx), int(sy), int(radius_at(t)) + 6, (18, 22, 34))
+    for t, (sx, sy) in zip([i / 40.0 for i in range(41)], spine):
+        c.circle(int(sx), int(sy), int(radius_at(t)), (216, 42, 46))
+    for t, (sx, sy) in zip([i / 40.0 for i in range(41)], spine):
+        r = radius_at(t)
+        c.circle(int(sx + r * 0.45), int(sy - r * 0.12), max(3, int(r * 0.28)),
+                 (255, 122, 110))
+    # cap at the tip, pointing up-left just under the bar
+    tipx, tipy = spine[-1]
+    prevx, prevy = spine[-2]
+    tx, ty = tipx - prevx, tipy - prevy
+    tl = math.hypot(tx, ty) or 1.0
+    tx, ty = tx / tl, ty / tl
+    c.thick_line(int(tipx), int(tipy),
+                 int(tipx + tx * 40), int(tipy + ty * 40), 38, (18, 22, 34))
+    c.thick_line(int(tipx), int(tipy),
+                 int(tipx + tx * 40), int(tipy + ty * 40), 28, (150, 28, 34))
+    # white label band across the fat part of the body, turned with the
+    # spine's tangent so it reads as a band wrapped around the bottle
+    lx, ly = spine[17]
+    ax, ay = spine[18]
+    ang = math.atan2(ay - ly, ax - lx)
+    ca, sa = math.cos(ang), math.sin(ang)
+    hw, hh = 78, 27  # half-width along the spine, half-height across it
+    corners = []
+    for sx, sy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+        corners.append((lx + sx * ca - sy * sa, ly + sx * sa + sy * ca))
+    c.poly([(int(x), int(y)) for x, y in corners], (246, 242, 232))
+    # the bottle's face: wide eyes looking up at the bar, mouth open with
+    # the effort of the bend -- on the red shoulder, clear of the label
+    fx, fy = spine[27]
+    eyes(c, int(fx) - 4, int(fy) - 28, 13, dx=2, dy=-4)
+    mouth(c, int(fx) - 2, int(fy) + 6, 12, kind="o")
 
-    # right-back: jam jar, listening
-    shadow(img, [636, 536, 736, 580], blur=7, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [642, 428, 730, 574], 12, fill=(178, 60, 70, 210),
-          outline=(90, 30, 35, 255), width=2)
-    rrect(d, [638, 412, 734, 436], 8, fill=(240, 220, 130, 255))
-    d.rectangle([642, 486, 730, 532], fill=(245, 240, 225, 255))
-    eyes(d, 686, 460, 7, dx=-5, dy=2)
-    mouth(d, 686, 508, 8)
+    # ---- the crowd: three watchers on the shelf, all eyes on the bottle --
+    # left: an egg, leaning in, mouth open in a cheer
+    outline_ellipse(c, 300, 778, 52, 68, (250, 244, 228), 4)
+    eyes(c, 300, 766, 11, dx=7, dy=-2)
+    mouth(c, 300, 802, 11, kind="o")
+    # right: a yogurt tub, lid on, grinning at the bend
+    outline_rrect(c, 690, 734, 800, 848, 12, (246, 240, 224), 4)
+    c.rrect(684, 716, 806, 740, 9, (96, 140, 200))
+    eyes(c, 745, 772, 10, dx=-7, dy=-2)
+    mouth(c, 745, 802, 10, kind="smile")
+    # far right, half-hidden behind the jam jar's base: a little pickle
+    outline_ellipse(c, 902, 796, 40, 52, (110, 160, 72), 4)
+    eyes(c, 902, 786, 9, dx=-6, dy=-2)
+    mouth(c, 902, 812, 8, kind="smile")
 
-    # right: rice tub, leaning in toward the speaker
-    cx, cy = container(758, 466, 112, 96, (245, 240, 225), (210, 200, 180))
-    eyes(d, cx, cy - 8, 8, dx=-6, dy=0)
-    mouth(d, cx, cy + 22, 9)
+    # ---- warm light pool over the game, then darken the edges ------------
+    c.glow(480, 620, 370, (255, 208, 128), 34)
+    c.vignette(strength=0.42, start=0.45)
 
-    # the small round table, in FRONT of the speaker, big enough to read as
-    # the meeting's table, with one cookie and a crumb trail leading to it
-    d = ImageDraw.Draw(img, "RGBA")
-    d.ellipse([404, 560, 620, 594], fill=(240, 240, 235, 255),
-              outline=(190, 190, 180, 255), width=2)
-    d.ellipse([488, 568, 540, 590], fill=(214, 170, 90, 255))  # one cookie
-    d.ellipse([502, 574, 510, 582], fill=(120, 70, 30, 255))
-    d.ellipse([518, 576, 526, 584], fill=(120, 70, 30, 255))
-    for (x, y, r) in ((628, 584, 4), (656, 588, 3), (684, 588, 4)):
-        d.ellipse([x - r, y - r, x + r, y + r], fill=(214, 170, 90, 255))
-
-    # ---------------- bottom shelf: the cake ---------------------------
-    shelf(img, 836)
-    d = ImageDraw.Draw(img, "RGBA")
-
-    # bottle lying on its side, asleep, on the left
-    shadow(img, [150, 812, 330, 838], blur=8, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    rrect(d, [168, 748, 318, 812], 26, fill=(90, 140, 90, 255),
-          outline=(50, 90, 50, 255), width=2)
-    d.polygon([(318, 758), (348, 770), (348, 790), (318, 802)],
-              fill=(60, 100, 60, 255))
-    d.rectangle([168, 772, 196, 788], fill=(240, 235, 220, 255))
-    eyes(d, 232, 780, 8, closed=True)
-
-    # THE CAKE: on a plate at the right, turned away, one big bite gone
-    # from its front-right corner — the bite is a notch cut INTO the cake,
-    # painted in the dark wall colour so it reads as missing cake.
-    shadow(img, [648, 812, 892, 838], blur=8, alpha=80)
-    d = ImageDraw.Draw(img, "RGBA")
-    d.ellipse([668, 790, 872, 834], fill=(240, 240, 235, 255),
-              outline=(190, 190, 180, 255), width=2)
-    # cake body: pink frosting, chocolate layers. THE BITE is built into
-    # the cake's own outline: a quarter-circle notch scooped out of the
-    # top-right corner, so it can only read as missing cake.
-    bite_arc = [(816, 700), (818, 712), (825, 721), (835, 728), (846, 730)]
-    cake = [(706, 700)] + bite_arc + [(846, 790), (706, 790)]
-    d.polygon(cake, fill=(245, 180, 200, 255), outline=(160, 90, 110, 255))
-    d.rectangle([706, 742, 846, 762], fill=(120, 70, 45, 255))
-    # cherry on top
-    d.ellipse([762, 676, 792, 706], fill=(200, 30, 50, 255))
-    d.line([777, 676, 792, 660], fill=(60, 120, 60, 255), width=3)
-    # crumbs fallen from the bitten corner onto the plate
-    for (x, y, r) in ((850, 800, 4), (862, 812, 3), (840, 814, 3)):
-        d.ellipse([x - r, y - r, x + r, y + r], fill=(245, 180, 200, 255))
-    # cake's nervous eyes, glancing sideways toward the meeting
-    eyes(d, 742, 722, 8, dx=-5, dy=0)
-    mouth(d, 742, 748, 7, kind="flat")
-    # fork lying flat beside the plate, as if hastily dropped
-    d.line([622, 820, 668, 800], fill=(210, 210, 210, 255), width=5)
-    d.line([668, 800, 684, 794], fill=(210, 210, 210, 255), width=4)
-    d.line([664, 806, 680, 800], fill=(210, 210, 210, 255), width=4)
-
-    # ---------------- bottom drawer: carrot + cheese peeking -----------
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([58, 872, 966, 1000], fill=(14, 22, 40, 255))
-    d.rectangle([58, 872, 966, 884], fill=(120, 150, 190, 120))
-    # drawer handle slot
-    d.rounded_rectangle([432, 924, 592, 946], radius=11,
-                        fill=(30, 42, 64, 255), outline=(90, 115, 150, 255),
-                        width=2)
-    # carrot tip + eyes peeking over the drawer edge, left of centre
-    d.polygon([(296, 872), (348, 872), (322, 824)], fill=(235, 130, 40, 255))
-    d.polygon([(312, 832), (304, 804), (314, 830)], fill=(70, 140, 70, 255))
-    d.polygon([(328, 832), (336, 804), (326, 830)], fill=(70, 140, 70, 255))
-    eyes(d, 322, 850, 8, dx=0, dy=-2)
-    # a cheese wedge peeking on the right side of the drawer
-    d.polygon([(700, 872), (796, 872), (796, 820)], fill=(245, 210, 90, 255),
-              outline=(180, 140, 40, 255))
-    for (x, y) in ((744, 852), (770, 840), (724, 862)):
-        d.ellipse([x - 4, y - 4, x + 4, y + 4], fill=(200, 150, 40, 255))
-    eyes(d, 754, 846, 7, dx=0, dy=-2)
-
-    # ---------------- vignette: darken the edges, keep the meeting lit -
-    vig = Image.new("L", (W, H), 0)
-    dv = ImageDraw.Draw(vig)
-    dv.ellipse([-220, -220, W + 220, H + 220], fill=255)
-    vig = vig.filter(ImageFilter.GaussianBlur(160))
-    dark = Image.new("RGB", (W, H), (4, 7, 14))
-    base = img.convert("RGB")
-    base.paste(dark, (0, 0), Image.eval(vig, lambda v: 255 - v))
-
-    # warm light pool over the meeting shelf
-    pool = radial_glow(W, (512, 470), 330, (255, 210, 120), peak=42)
-    base = Image.alpha_composite(base.convert("RGBA"), pool).convert("RGB")
-
-    # save
+    data = c.png_bytes()
     out = OUT
     try:
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        base.save(out, "PNG", optimize=True)
+        with open(out, "wb") as f:
+            f.write(data)
     except OSError:
         out = os.path.join(os.getcwd(), "entry.png")
-        base.save(out, "PNG", optimize=True)
-    print("wrote", out, os.path.getsize(out), "bytes")
+        with open(out, "wb") as f:
+            f.write(data)
+    print("wrote", out, len(data), "bytes")
     return out
 
 

@@ -7,26 +7,22 @@
 A program that draws one PNG of the inside of a fridge at 3 a.m., where the
 food is living its secret night life.
 
-The joke, readable in two seconds at thumbnail size:
+The joke, readable in two seconds at thumbnail size — **how low can the
+ketchup go?** A giant red ketchup bottle arches backward under a celery-stick
+limbo bar, held up at both ends by a pickle jar (left) and a jam jar (right).
+An egg, a yogurt tub and a little pickle watch from the shelf, all eyes on
+the bottle. The milk carton sleeps in the dark background, and a small clock
+on the back wall reads 3:00.
 
-- **Middle shelf — the emergency meeting.** Five leftovers sit in a tight arc
-  around one small round table with a single cookie. The tub in the middle
-  has its lid flipped open and a fork raised: it has the floor. Everyone is
-  looking at it.
-- **Top shelf — the milk stands guard**, upright and stern, while the eggs
-  sleep beside it. A small clock on the back wall reads 3:00.
-- **Bottom shelf — the cake pretends it was never touched**, eyes glancing
-  sideways, while a whole corner has already been bitten off it and the
-  crumbs are still on the plate. A bottle lies on its side, asleep; a carrot
-  and a wedge of cheese peek over the drawer below.
-
-No words carry the joke. Everything is drawn with Python + Pillow, no
-external assets: one `main.py`, deterministic output.
+No words carry the joke. Everything is drawn with Python's standard library
+only — no third-party packages — with a small built-in PNG encoder, so the
+entry runs exactly as the grader runs it (`python3 -P -s main.py`): one
+`main.py`, deterministic output.
 
 ## Run
 
 ```sh
-python3 main.py
+python3 -P -s main.py
 ```
 
 Writes `entry.png` (1024×1024, PNG) to `/output/entry.png` when that
